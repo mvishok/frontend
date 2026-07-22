@@ -27,7 +27,9 @@ export default function ResumePreview({ onSectionClick, activeSection }: ResumeP
   const currentResume = resumes.find((r) => r.id === selectedResumeId);
 
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState(1.0);
+  const [isZoomAuto, setIsZoomAuto] = useState(true);
   const [htmlContent, setHtmlContent] = useState('');
   const [loading, setLoading] = useState(true);
   const [pageCount, setPageCount] = useState(1);
@@ -40,6 +42,33 @@ export default function ResumePreview({ onSectionClick, activeSection }: ResumeP
   const roRef = useRef<ResizeObserver | null>(null);
   const injectingRef = useRef(false);    // prevents ResizeObserver re-entrancy
   const rawContentBottomRef = useRef(0); // cache: content height before spacers (set by injectPageBreakSpacers)
+
+  // Auto-fit page to container width
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const observer = new ResizeObserver((entries) => {
+      if (!isZoomAuto) return;
+      for (const entry of entries) {
+        const style = window.getComputedStyle(container);
+        const paddingLeft = parseFloat(style.paddingLeft) || 24;
+        const paddingRight = parseFloat(style.paddingRight) || 24;
+        const availableW = entry.contentRect.width || (container.clientWidth - paddingLeft - paddingRight);
+        
+        // 8.5in = 816px layout width
+        const targetW = 816;
+        // Leave at least 16px total horizontal margin
+        const fitZoom = Math.min(1.5, Math.max(0.35, (availableW - 16) / targetW));
+        setZoom(Number(fitZoom.toFixed(3)));
+      }
+    });
+
+    observer.observe(container);
+    return () => {
+      observer.disconnect();
+    };
+  }, [isZoomAuto]);
 
   /* ─── drag-end cleanup ───────────────────────────────────────── */
   useEffect(() => {
@@ -152,15 +181,46 @@ export default function ResumePreview({ onSectionClick, activeSection }: ResumeP
       return;
     }
 
-    // 2. Snapshot ALL child positions NOW — before any spacer insertions
-    //    (reading live offsetTop after earlier siblings get spacers causes double-counting)
-    const snapshot = Array.from(pageEl.children)
-      .filter(el => !el.classList.contains('page-break-spacer'))
-      .map(el => ({
-        el: el as HTMLElement,
-        top: (el as HTMLElement).offsetTop,
-        height: (el as HTMLElement).offsetHeight,
-      }));
+    // 2. Snapshot ALL element positions NOW — before any spacer insertions
+    //    We drill down into sections to get individual entries (.entry, .skill-line)
+    //    so the page break slicer can slice *inside* a section rather than pushing the whole section.
+    const items: HTMLElement[] = [];
+    Array.from(pageEl.children).forEach((child) => {
+      if (child.classList.contains('page-break-spacer')) return;
+      
+      const tagName = child.tagName.toLowerCase();
+      if (tagName === 'section') {
+        const titleEl = child.querySelector('.section-title') || child.querySelector('h2');
+        if (titleEl) {
+          items.push(titleEl as HTMLElement);
+        }
+        
+        const entries = Array.from(child.querySelectorAll('.entry, .skill-line'));
+        if (entries.length > 0) {
+          entries.forEach((entry) => {
+            items.push(entry as HTMLElement);
+          });
+        } else if (!titleEl) {
+          items.push(child as HTMLElement);
+        }
+      } else {
+        items.push(child as HTMLElement);
+      }
+    });
+
+    const snapshot = items.map((el) => {
+      let top = el.offsetTop;
+      let parent = el.offsetParent as HTMLElement | null;
+      while (parent && parent !== pageEl && pageEl.contains(parent)) {
+        top += parent.offsetTop;
+        parent = parent.offsetParent as HTMLElement | null;
+      }
+      return {
+        el,
+        top,
+        height: el.offsetHeight,
+      };
+    });
 
     // 3. Compute raw content bottom BEFORE any insertions — cache for measurePages
     let rawBottom = 0;
@@ -199,7 +259,7 @@ export default function ResumePreview({ onSectionClick, activeSection }: ResumeP
         // Child straddles a page break — push it entirely to the next page
         const pageEndY = (pageOfTop + 1) * PAGE_H_PX;
         const spacerH = Math.max(0, (pageEndY - childTop) + MARGIN);
-        pageEl.insertBefore(makeSpacerEl(spacerH), child);
+        child.parentNode?.insertBefore(makeSpacerEl(spacerH), child);
         extraOffset += spacerH;
         child.classList.add('page-break-before'); // for print CSS
       } else {
@@ -214,7 +274,7 @@ export default function ResumePreview({ onSectionClick, activeSection }: ResumeP
         if (pageOfTop > 0) {
           const distFromTop = childTop - pageOfTop * PAGE_H_PX;
           if (distFromTop < MARGIN) {
-            pageEl.insertBefore(makeSpacerEl(MARGIN - distFromTop), child);
+            child.parentNode?.insertBefore(makeSpacerEl(MARGIN - distFromTop), child);
             extraOffset += MARGIN - distFromTop;
           }
         }
@@ -229,6 +289,15 @@ export default function ResumePreview({ onSectionClick, activeSection }: ResumeP
   const injectStyles = useCallback((doc: Document) => {
     const tc = useResumeStore.getState().templateConfig;
     if (!tc) return;
+
+    // Inject fallback font stylesheet from jsdelivr if not already present
+    if (!doc.querySelector('link[href*="vsalvino/computer-modern"]')) {
+      const fontLink = doc.createElement('link');
+      fontLink.rel = 'stylesheet';
+      fontLink.href = 'https://cdn.jsdelivr.net/gh/vsalvino/computer-modern@main/fonts/serif.css';
+      doc.head.appendChild(fontLink);
+    }
+
     doc.getElementById('preview-style-overrides')?.remove();
     const style = doc.createElement('style');
     style.id = 'preview-style-overrides';
@@ -236,8 +305,17 @@ export default function ResumePreview({ onSectionClick, activeSection }: ResumeP
     const base = tc.sections.map((s) => s.selector).join(', ');
     style.innerHTML = `
       #page { height: auto !important; min-height: ${PAGE_H_IN}in !important; overflow: visible !important; padding: 0.5in 0.6in !important; box-sizing: border-box !important; }
-      /* Lock html+body to 816px so template never reflows to mobile layout on narrow devices */
-      html, body { overflow: visible !important; height: auto !important; width: 816px !important; min-width: 816px !important; }
+      /* Lock html+body to 816px and disable text inflation on mobile devices */
+      html, body { 
+        overflow: visible !important; 
+        height: auto !important; 
+        width: 816px !important; 
+        min-width: 816px !important; 
+        -webkit-text-size-adjust: 100% !important;
+        text-size-adjust: 100% !important;
+        -moz-text-size-adjust: 100% !important;
+        -ms-text-size-adjust: 100% !important;
+      }
       ${hover} { outline: 2px dashed rgba(249,115,22,0.7) !important; outline-offset: 4px !important; border-radius: 4px !important; cursor: pointer !important; transition: outline-color 0.2s ease; }
       ${base} { transition: all 0.2s ease; }
       .section-drag-highlight { outline: 2.5px dashed #e36414 !important; outline-offset: 4px !important; border-radius: 4px !important; background-color: rgba(227,100,20,0.05) !important; }
@@ -247,7 +325,12 @@ export default function ResumePreview({ onSectionClick, activeSection }: ResumeP
       @media print {
         /* Lock page to letter size with no browser margins so natural breaks align with our 1056px grid */
         @page { size: 8.5in 11in; margin: 0; }
-        html, body { margin: 0 !important; padding: 0 !important; }
+        html, body { 
+          margin: 0 !important; 
+          padding: 0 !important; 
+          -webkit-text-size-adjust: 100% !important;
+          text-size-adjust: 100% !important;
+        }
         /* Keep #page auto-height so it flows across multiple print pages */
         #page { height: auto !important; min-height: 0 !important; overflow: visible !important; padding: 0.5in 0.6in !important; box-sizing: border-box !important; }
         /* KEEP spacers visible so layout matches preview exactly.
@@ -284,11 +367,22 @@ export default function ResumePreview({ onSectionClick, activeSection }: ResumeP
       win.renderResume({ ...getFallbackRenderData(activeContent), templateConfig });
       injectStyles(doc);
       bindHandlers(doc);
-      // Wait two frames for layout, then inject page-break spacers
-      requestAnimationFrame(() => requestAnimationFrame(() => {
+      
+      const runLayout = () => {
         injectPageBreakSpacers(doc);
         measurePages();
-      }));
+      };
+
+      // Ensure fonts are loaded before computing spacers to avoid line shifts
+      if (doc.fonts && typeof doc.fonts.ready !== 'undefined') {
+        doc.fonts.ready.then(() => {
+          requestAnimationFrame(() => requestAnimationFrame(runLayout));
+        }).catch(() => {
+          requestAnimationFrame(() => requestAnimationFrame(runLayout));
+        });
+      } else {
+        requestAnimationFrame(() => requestAnimationFrame(runLayout));
+      }
     };
 
     if (lastResumeIdRef.current !== selectedResumeId || !iframeReadyRef.current) {
@@ -366,9 +460,22 @@ export default function ResumePreview({ onSectionClick, activeSection }: ResumeP
     }
   }, [activeSection, templateConfig, htmlContent]);
 
-  const handleZoomIn = () => setZoom((p) => Math.min(p + 0.1, 1.5));
-  const handleZoomOut = () => setZoom((p) => Math.max(p - 0.1, 0.45));
-  const handleResetZoom = () => setZoom(1.0);
+  const handleZoomIn = () => {
+    setIsZoomAuto(false);
+    setZoom((p) => Math.min(p + 0.1, 1.5));
+  };
+  const handleZoomOut = () => {
+    setIsZoomAuto(false);
+    setZoom((p) => Math.max(p - 0.1, 0.45));
+  };
+  const handleResetZoom = () => {
+    if (isZoomAuto) {
+      setIsZoomAuto(false);
+      setZoom(1.0);
+    } else {
+      setIsZoomAuto(true);
+    }
+  };
 
   /* ─── empty state ────────────────────────────────────────────── */
   if (!currentResume) {
@@ -405,6 +512,7 @@ export default function ResumePreview({ onSectionClick, activeSection }: ResumeP
   return (
     <div className="preview-workspace" style={{ position: 'relative' }}>
       <div
+        ref={containerRef}
         className="preview-canvas-container"
         onDragEnter={onDragEnter}
         onDragOver={onDragOver}
@@ -579,8 +687,13 @@ export default function ResumePreview({ onSectionClick, activeSection }: ResumeP
               <line x1="5" y1="12" x2="19" y2="12" />
             </svg>
           </button>
-          <span className="zoom-indicator" onClick={handleResetZoom} title="Reset to 100%">
-            {Math.round(zoom * 100)}%
+          <span 
+            className="zoom-indicator" 
+            onClick={handleResetZoom} 
+            title={isZoomAuto ? "Switch to 100% Zoom" : "Switch to Auto Fit"}
+            style={{ fontWeight: isZoomAuto ? 800 : 700 }}
+          >
+            {isZoomAuto ? 'Auto' : `${Math.round(zoom * 100)}%`}
           </span>
           <button onClick={handleZoomIn} className="zoom-btn" title="Zoom In">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
